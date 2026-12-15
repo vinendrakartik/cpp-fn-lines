@@ -1,0 +1,12 @@
+{
+  "name": "cpp-fn-lines",
+  "displayName": "CPP Function Lines",
+  "version": "0.0.1",
+  "engines": {
+    "vscode": "^1.85.0"
+  },
+  "activationEvents": [
+    "onStartupFinished"
+  ],
+  "main": "./extension.js"
+}
