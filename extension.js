@@ -8,8 +8,19 @@ const FUNCTION_KINDS = new Set([
 ]);
 
 let decorationType;
+let outputChannel;
+
+function log(msg) {
+    if (outputChannel) {
+        outputChannel.appendLine(`[${new Date().toISOString()}] ${msg}`);
+    }
+}
 
 function activate(context) {
+    outputChannel = vscode.window.createOutputChannel('CPP Function Lines');
+    context.subscriptions.push(outputChannel);
+    log('Activating cpp-fn-lines...');
+
     decorationType = vscode.window.createTextEditorDecorationType({
         before: {
             margin: '0 0.8ch 0 0',
@@ -93,15 +104,64 @@ function stripLineComment(lineText) {
 
 function findOpeningBraceLine(doc, funcSymbol) {
     const startLine = Math.max(funcSymbol.selectionRange.start.line, funcSymbol.range.start.line);
-    const endLine = funcSymbol.range.end.line;
+    const maxSearchLine = Math.min(doc.lineCount - 1, funcSymbol.range.end.line + 50);
 
-    for (let line = startLine; line <= endLine; line++) {
+    for (let line = startLine; line <= maxSearchLine; line++) {
         const codeOnly = stripLineComment(doc.lineAt(line).text);
         if (codeOnly.includes('{')) {
             return line;
         }
     }
     return -1;
+}
+
+function findFallbackFunctionBlocks(doc) {
+    // Fallback when document symbols are empty: match top-level/namespace function signatures followed by '{'
+    const blocks = [];
+    const nonFuncKeywords = /^(if|else|for|while|switch|catch|return|case|default)\b/;
+    const fnSignatureRe = /^\s*(?:[\w:*&<>~\s]+\s+)?(?:[\w~]+::)*[\w~]+\s*\([^;]*\)\s*(?:const)?\s*(?:override|final|noexcept)?\s*$/;
+
+    let depth = 0;
+    let pendingSignature = false;
+    let activeOpenLine = -1;
+    let activeDepth = 0;
+
+    for (let line = 0; line < doc.lineCount; line++) {
+        const code = stripLineComment(doc.lineAt(line).text).trim();
+        if (!code) {
+            continue;
+        }
+
+        const prevDepth = depth;
+        if (depth === 0 && !nonFuncKeywords.test(code) && fnSignatureRe.test(code)) {
+            pendingSignature = true;
+        }
+
+        for (let i = 0; i < code.length; i++) {
+            const ch = code[i];
+            if (ch === '{') {
+                depth++;
+                if (prevDepth === 0 && pendingSignature && activeOpenLine < 0) {
+                    activeOpenLine = line;
+                    activeDepth = depth;
+                    pendingSignature = false;
+                }
+            } else if (ch === '}') {
+                if (activeOpenLine >= 0 && depth === activeDepth) {
+                    blocks.push({ openLine: activeOpenLine, closeLine: line });
+                    activeOpenLine = -1;
+                    activeDepth = 0;
+                }
+                depth = Math.max(0, depth - 1);
+            }
+        }
+
+        if (depth === 0 && !code.endsWith(')') && !code.endsWith(':') && !code.endsWith(',')) {
+            pendingSignature = false;
+        }
+    }
+
+    return blocks;
 }
 
 async function refreshDecorations(editor) {
@@ -114,27 +174,37 @@ async function refreshDecorations(editor) {
         return;
     }
 
-    const rawSymbols = await vscode.commands.executeCommand(
-        'vscode.executeDocumentSymbolProvider',
-        doc.uri
-    );
+    let blocks = [];
+    try {
+        const rawSymbols = await vscode.commands.executeCommand(
+            'vscode.executeDocumentSymbolProvider',
+            doc.uri
+        );
+        const functions = collectFunctionSymbols(rawSymbols);
+        for (const fn of functions) {
+            const openBraceLine = findOpeningBraceLine(doc, fn);
+            if (openBraceLine >= 0) {
+                blocks.push({ openLine: openBraceLine, closeLine: fn.range.end.line });
+            }
+        }
+    } catch (err) {
+        log(`Symbol provider error: ${err}`);
+    }
 
-    const functions = collectFunctionSymbols(rawSymbols);
+    if (blocks.length === 0) {
+        blocks = findFallbackFunctionBlocks(doc);
+    }
+
     const decorations = [];
     const seenLines = new Set();
 
-    for (const fn of functions) {
-        const openBraceLine = findOpeningBraceLine(doc, fn);
-        if (openBraceLine < 0) {
-            continue;
-        }
-        const closeLine = fn.range.end.line;
-        for (let line = openBraceLine; line <= closeLine; line++) {
+    for (const blk of blocks) {
+        for (let line = blk.openLine; line <= blk.closeLine; line++) {
             if (line < 0 || line >= doc.lineCount || seenLines.has(line)) {
                 continue;
             }
             seenLines.add(line);
-            const fnLineNum = line - openBraceLine + 1;
+            const fnLineNum = line - blk.openLine + 1;
             const lineStart = doc.lineAt(line).range.start;
 
             decorations.push({
@@ -148,6 +218,7 @@ async function refreshDecorations(editor) {
         }
     }
 
+    log(`Rendered ${decorations.length} line decorations across ${blocks.length} functions in ${doc.fileName}`);
     editor.setDecorations(decorationType, decorations);
 }
 
